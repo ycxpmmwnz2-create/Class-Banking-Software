@@ -8,7 +8,7 @@ import {
   STUDENT_LOGIN_OUTCOMES,
 } from './studentCredentialVerifier.js'
 import { deriveDeterministicStudentAuthUid } from './scopedCredentialProjection.js'
-import { formatClassroomCode } from './identityNormalization.js'
+import { formatClassroomCode, hashSha256 } from './identityNormalization.js'
 
 const CLASS_A_CODE = '23456789'
 const CLASS_B_CODE = '3456789A'
@@ -568,7 +568,7 @@ test('a full identifier bucket blocks every PIN before verification until expiry
     assert.equal(
       readPaths.length,
       3,
-      'a throttled attempt may read only identifier, source, and global buckets',
+      'a throttled attempt may read only identifier, source, and tenant buckets',
     )
     assert.equal(
       readPaths.every(path => path.startsWith('studentLoginThrottle/')),
@@ -583,7 +583,7 @@ test('a full identifier bucket blocks every PIN before verification until expiry
   )
 
   // Fast forward past the window: the legitimate PIN is verified and the
-  // identifier bucket is cleared without erasing source/global evidence.
+  // identifier bucket is cleared without erasing source/tenant evidence.
   currentTime += 6 * 60 * 1000
   const recovered = await verifyStudentCredentialV2(
     { classroomCode: CLASS_A_CODE, loginId: 'alex-smith', pin: 'correct' },
@@ -602,6 +602,48 @@ test('a full identifier bucket blocks every PIN before verification until expiry
       .map(entry => entry.data.attempts.length).sort((a, b) => a - b),
     [0, 12, 12],
   )
+})
+
+test('an exhausted tenant budget cannot block another classroom login', async () => {
+  const tenantBudgetPath = `studentLoginThrottle/${hashSha256(
+    `student-login-tenant-v1\0${CLASS_A_CODE}`,
+  )}`
+  const initialDocs = {
+    ...classroomFixture('classA', 'teacherA', CLASS_A_CODE),
+    ...classroomFixture('classB', 'teacherB', CLASS_B_CODE),
+    ...credentialFixture('classA', 'alex-smith', 'stu_a'),
+    ...credentialFixture('classB', 'alex-smith', 'stu_b'),
+    [tenantBudgetPath]: {
+      attempts: Array.from({ length: 300 }, () => 1000),
+      updatedAt: 1000,
+    },
+  }
+  const firestore = createMockFirestore(initialDocs)
+  const factory = tokenFactory()
+  let pinVerifications = 0
+  const dependencies = {
+    firestore,
+    verifyPin: async () => { pinVerifications += 1; return true },
+    now: () => 2000,
+    createCustomToken: factory.createCustomToken,
+  }
+
+  await assert.rejects(
+    () => verifyStudentCredentialV2(
+      { classroomCode: CLASS_A_CODE, loginId: 'alex-smith', pin: 'correct' },
+      dependencies,
+    ),
+    StudentVerifierError,
+  )
+  assert.equal(pinVerifications, 0, 'the exhausted tenant must stop before PIN verification')
+
+  const unaffected = await verifyStudentCredentialV2(
+    { classroomCode: CLASS_B_CODE, loginId: 'alex-smith', pin: 'correct' },
+    dependencies,
+  )
+  assert.equal(unaffected.claims.classroomId, 'classB')
+  assert.equal(pinVerifications, 1)
+  assert.equal(factory.calls.length, 1)
 })
 
 test('repeated malformed and unknown-code attempts reach the digest throttle', async () => {
@@ -641,7 +683,7 @@ test('repeated malformed and unknown-code attempts reach the digest throttle', a
     }
 
     const throttleDocs = logEntries(firestore, 'studentLoginThrottle/')
-    assert.equal(throttleDocs.length, 3, `${desc}: identifier, source, and global buckets`)
+    assert.equal(throttleDocs.length, 3, `${desc}: identifier, source, and tenant buckets`)
     assert.equal(
       throttleDocs.every(entry => entry.data.attempts.length === 10),
       true,
