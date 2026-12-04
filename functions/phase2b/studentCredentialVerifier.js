@@ -30,7 +30,7 @@ const MAX_CREDENTIAL_FAILED_ATTEMPTS = 5
 const THROTTLE_WINDOW_MS = 5 * 60 * 1000
 const MAX_THROTTLE_ATTEMPTS = 10
 const MAX_SOURCE_ATTEMPTS = 30
-const MAX_GLOBAL_ATTEMPTS = 300
+const MAX_TENANT_ATTEMPTS = 300
 const SUPPORTED_CREDENTIAL_SCHEMA_VERSION = 1
 
 const GENERIC_STUDENT_LOGIN_MESSAGE = 'Invalid student credentials.'
@@ -274,9 +274,13 @@ export async function verifyStudentCredentialV2(
   const identifierDigest = hashSha256(`${throttleCodeKey}\0${throttleLoginKey}`)
   const throttleRef = firestore.doc(studentLoginThrottlePath(identifierDigest))
   const sourceDigest = hashSha256(`student-login-source-v1\0${String(sourceKey).slice(0, 200)}`)
-  const globalDigest = hashSha256('student-login-global-v1')
+  // A public caller may exhaust a classroom's bounded breaker, but must never
+  // consume capacity used by a different tenant. Canonical classroom-code
+  // aliases intentionally share one tenant budget; malformed or unresolved
+  // codes remain isolated by their bounded raw fallback and the source budget.
+  const tenantDigest = hashSha256(`student-login-tenant-v1\0${throttleCodeKey}`)
   const sourceThrottleRef = firestore.doc(studentLoginThrottlePath(sourceDigest))
-  const globalThrottleRef = firestore.doc(studentLoginThrottlePath(globalDigest))
+  const tenantThrottleRef = firestore.doc(studentLoginThrottlePath(tenantDigest))
 
   const result = await firestore.runTransaction(async (transaction) => {
     // ---------------------------------------------------------------------
@@ -285,7 +289,7 @@ export async function verifyStudentCredentialV2(
     // ---------------------------------------------------------------------
     const throttleSnap = await transaction.get(throttleRef)
     const sourceThrottleSnap = await transaction.get(sourceThrottleRef)
-    const globalThrottleSnap = await transaction.get(globalThrottleRef)
+    const tenantThrottleSnap = await transaction.get(tenantThrottleRef)
     const throttleData = throttleSnap.exists ? (throttleSnap.data() ?? {}) : {}
     const recordedAttempts = Array.isArray(throttleData.attempts)
       ? throttleData.attempts
@@ -301,16 +305,16 @@ export async function verifyStudentCredentialV2(
       )
     }
     const sourceAttemptsInWindow = attemptsFor(sourceThrottleSnap)
-    const globalAttemptsInWindow = attemptsFor(globalThrottleSnap)
-    const sourceOrGlobalThrottled =
+    const tenantAttemptsInWindow = attemptsFor(tenantThrottleSnap)
+    const sourceOrTenantThrottled =
       sourceAttemptsInWindow.length >= MAX_SOURCE_ATTEMPTS ||
-      globalAttemptsInWindow.length >= MAX_GLOBAL_ATTEMPTS
+      tenantAttemptsInWindow.length >= MAX_TENANT_ATTEMPTS
     const identifierThrottled = attemptsInWindow.length >= MAX_THROTTLE_ATTEMPTS
 
-    // A full identifier bucket is a hard pre-verification gate. Source/global
-    // circuit breakers remain independent additional controls, but no classroom
-    // or credential lookup may continue a distributed four-digit PIN search.
-    const resolved = !sourceOrGlobalThrottled && !identifierThrottled &&
+    // A full identifier bucket is a hard pre-verification gate. Source and
+    // tenant circuit breakers remain independent additional controls, but no
+    // classroom or credential lookup may continue a distributed PIN search.
+    const resolved = !sourceOrTenantThrottled && !identifierThrottled &&
       shapeValid && canonicalCode && canonicalLoginId
       ? await resolveClassroomFromCode(transaction, firestore, canonicalCode)
       : null
@@ -335,7 +339,7 @@ export async function verifyStudentCredentialV2(
     let credentialVersion = null
     let dummyCompareNeeded = true
 
-    if (sourceOrGlobalThrottled) {
+    if (sourceOrTenantThrottled) {
       outcome = STUDENT_LOGIN_OUTCOMES.THROTTLED
       dummyCompareNeeded = false
     } else if (identifierThrottled) {
@@ -398,22 +402,22 @@ export async function verifyStudentCredentialV2(
     const failedAttempt = outcome !== STUDENT_LOGIN_OUTCOMES.SUCCESS &&
       outcome !== STUDENT_LOGIN_OUTCOMES.THROTTLED
     const boundedThrottledFailure = outcome === STUDENT_LOGIN_OUTCOMES.THROTTLED &&
-      !sourceOrGlobalThrottled
-    if (!sourceOrGlobalThrottled && (failedAttempt || boundedThrottledFailure)) {
+      !sourceOrTenantThrottled
+    if (!sourceOrTenantThrottled && (failedAttempt || boundedThrottledFailure)) {
       transaction.set(sourceThrottleRef, {
         attempts: [...sourceAttemptsInWindow, attemptTime].slice(-MAX_SOURCE_ATTEMPTS),
         updatedAt: attemptTime,
       })
-      transaction.set(globalThrottleRef, {
-        attempts: [...globalAttemptsInWindow, attemptTime].slice(-MAX_GLOBAL_ATTEMPTS),
+      transaction.set(tenantThrottleRef, {
+        attempts: [...tenantAttemptsInWindow, attemptTime].slice(-MAX_TENANT_ATTEMPTS),
         updatedAt: attemptTime,
       })
     }
     if (outcome === STUDENT_LOGIN_OUTCOMES.SUCCESS) {
       // A verified PIN clears only its own identifier bucket. It never erases
-      // source/global failure evidence and never consumes those budgets.
+      // source/tenant failure evidence and never consumes those budgets.
       transaction.set(throttleRef, { attempts: [], updatedAt: attemptTime })
-    } else if (!identifierThrottled && !sourceOrGlobalThrottled) {
+    } else if (!identifierThrottled && !sourceOrTenantThrottled) {
       transaction.set(throttleRef, {
         attempts: [...attemptsInWindow, attemptTime].slice(-MAX_THROTTLE_ATTEMPTS),
         updatedAt: attemptTime,

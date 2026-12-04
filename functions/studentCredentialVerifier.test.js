@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import bcrypt from 'bcryptjs'
 
 import { verifyStudentCredentials } from './studentCredentialVerifier.js'
@@ -343,4 +344,36 @@ test('source throttling bounds work across rotating login identifiers', async ()
   assert.equal(rejected, null)
   assert.equal(testStore.state.logs.length, before.logs)
   assert.equal(testStore.state.throttles.size, before.throttles)
+})
+
+test('an exhausted legacy account budget cannot block another student login', async () => {
+  const testStore = firestoreWithTestCredential(temporaryTestRecord)
+  const digest = value => createHash('sha256').update(value).digest('hex')
+  const attackedAccountBudget = digest('legacy-account-v1\0test-student')
+  testStore.state.throttles.set(attackedAccountBudget, {
+    attempts: Array.from({ length: 300 }, () => NOW),
+    updatedAt: NOW,
+  })
+
+  const unaffectedStudent = await verifyStudentCredentials(
+    { loginId: 'other-student', pin: '7391' },
+    {
+      firestore: testStore.firestore,
+      now: () => NOW + 1,
+      sourceKey: 'unaffected-source',
+    },
+  )
+  assert.equal(unaffectedStudent?.authUid, 'test-student')
+
+  const readsBeforeAttackedAccount = testStore.state.credentialReads
+  const attackedStudent = await verifyStudentCredentials(
+    { loginId: 'test-student', pin: '7391' },
+    {
+      firestore: testStore.firestore,
+      now: () => NOW + 2,
+      sourceKey: 'attacker-source',
+    },
+  )
+  assert.equal(attackedStudent, null)
+  assert.equal(testStore.state.credentialReads, readsBeforeAttackedAccount)
 })

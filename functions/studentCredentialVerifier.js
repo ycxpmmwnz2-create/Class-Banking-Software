@@ -10,7 +10,7 @@ const LOGIN_THROTTLE_COLLECTION = 'studentLoginThrottle'
 const THROTTLE_WINDOW_MS = 5 * 60 * 1000
 const MAX_IDENTIFIER_ATTEMPTS = 10
 const MAX_SOURCE_ATTEMPTS = 30
-const MAX_GLOBAL_ATTEMPTS = 300
+const MAX_ACCOUNT_ATTEMPTS = 300
 
 // PIN verification stays isolated here so the hashing strategy can be upgraded
 // without changing credential lookup, rate limiting, or custom-token creation.
@@ -77,12 +77,16 @@ export async function verifyStudentCredentials(
     .doc(digest(`legacy-identifier-v1\0${normalizedLoginId}`))
   const sourceThrottleRef = throttleCollection
     .doc(digest(`legacy-source-v1\0${String(sourceKey).slice(0, 200)}`))
-  const globalThrottleRef = throttleCollection.doc(digest('legacy-global-v1'))
+  // Legacy requests do not carry a tenant locator, so the narrowest stable
+  // pre-verification boundary is the normalized login account. Exhausting one
+  // account's breaker must not consume capacity used by unrelated students.
+  const accountThrottleRef = throttleCollection
+    .doc(digest(`legacy-account-v1\0${normalizedLoginId}`))
 
   return firestore.runTransaction(async transaction => {
     const identifierThrottleSnap = await transaction.get(identifierThrottleRef)
     const sourceThrottleSnap = await transaction.get(sourceThrottleRef)
-    const globalThrottleSnap = await transaction.get(globalThrottleRef)
+    const accountThrottleSnap = await transaction.get(accountThrottleRef)
     const attemptsFor = snapshot => {
       const data = snapshot.exists ? (snapshot.data() ?? {}) : {}
       return (Array.isArray(data.attempts) ? data.attempts : []).filter(
@@ -91,22 +95,22 @@ export async function verifyStudentCredentials(
     }
     const identifierAttempts = attemptsFor(identifierThrottleSnap)
     const sourceAttempts = attemptsFor(sourceThrottleSnap)
-    const globalAttempts = attemptsFor(globalThrottleSnap)
+    const accountAttempts = attemptsFor(accountThrottleSnap)
     const identifierThrottled = identifierAttempts.length >= MAX_IDENTIFIER_ATTEMPTS
-    const sourceOrGlobalThrottled =
+    const sourceOrAccountThrottled =
       sourceAttempts.length >= MAX_SOURCE_ATTEMPTS ||
-      globalAttempts.length >= MAX_GLOBAL_ATTEMPTS
-    if (sourceOrGlobalThrottled) {
+      accountAttempts.length >= MAX_ACCOUNT_ATTEMPTS
+    if (sourceOrAccountThrottled) {
       return null
     }
 
-    const recordSourceAndGlobalFailureBudgets = () => {
+    const recordSourceAndAccountFailureBudgets = () => {
       transaction.set(sourceThrottleRef, {
         attempts: [...sourceAttempts, attemptTime].slice(-MAX_SOURCE_ATTEMPTS),
         updatedAt: attemptTime,
       })
-      transaction.set(globalThrottleRef, {
-        attempts: [...globalAttempts, attemptTime].slice(-MAX_GLOBAL_ATTEMPTS),
+      transaction.set(accountThrottleRef, {
+        attempts: [...accountAttempts, attemptTime].slice(-MAX_ACCOUNT_ATTEMPTS),
         updatedAt: attemptTime,
       })
     }
@@ -115,7 +119,7 @@ export async function verifyStudentCredentials(
     // reading the credential or comparing any PIN so rotating source identities
     // cannot continue a distributed search for the four-digit value.
     if (identifierThrottled) {
-      recordSourceAndGlobalFailureBudgets()
+      recordSourceAndAccountFailureBudgets()
       return null
     }
 
@@ -126,7 +130,7 @@ export async function verifyStudentCredentials(
         attempts: [...identifierAttempts, attemptTime].slice(-MAX_IDENTIFIER_ATTEMPTS),
         updatedAt: attemptTime,
       })
-      recordSourceAndGlobalFailureBudgets()
+      recordSourceAndAccountFailureBudgets()
     }
 
     if (!snapshot.exists) {

@@ -6,7 +6,8 @@
 - Firestore classroom document is restricted to the teacher UID.
 - Teacher-only browser functions are guarded with `requireTeacher()`.
 - Student PIN login uses a callable Cloud Function, bcrypt hashes, bounded
-  identifier/source/global throttles, and server-side authentication logs.
+  identifier/source/tenant-or-account throttles, and server-side authentication
+  logs.
 - Student Add and Subtract submissions use a server-authoritative callable;
   direct student writes to student and transaction documents remain denied.
 - Only the test student is provisioned; the real roster is not migrated yet.
@@ -138,9 +139,10 @@ session-only, so remembering the locator never keeps a student signed in.
 
 Residual risk: on a shared or unattended browser the locator narrows an attacker
 to guessing a 4-digit PIN against a login ID that is now visible on the sign-in
-screen. Server-side bcrypt verification plus bounded per-identifier,
-per-source, and global rolling-window throttles limit compute, writes, and
-logging. Ten failures make the identifier bucket a hard pre-verification gate
+screen. Server-side bcrypt verification plus bounded per-identifier, per-source,
+and tenant-scoped rolling-window throttles limit compute, writes, and logging
+without sharing fail-closed capacity across classrooms. Ten failures make the
+identifier bucket a hard pre-verification gate
 for correct and incorrect PINs until the five-minute window expires; this
 bounded availability tradeoff prevents distributed callers from continuing the
 four-digit search by rotating source identities. "Use a different student"
